@@ -5,7 +5,7 @@ use crate::{
     metrics::EthRequestHandlerMetrics, transactions::blob::DATA_COLUMNS,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
-use alloy_eips::BlockHashOrNumber;
+use alloy_eips::{eip7594::BlobCellMask, BlockHashOrNumber};
 use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
@@ -78,9 +78,8 @@ pub const MAX_CELLS_SERVE: usize = 1024;
 
 /// Maximum number of blobs to serve cells for in a single response.
 ///
-/// A blob stored in full has all its cells computed for a mask with a parity column, so the
-/// response size alone doesn't bound the work. The handler stops serving such masks after the
-/// transaction that brings the response to 128 of these blobs or more.
+/// Even a data-only request may read a full sidecar from disk. The handler stops after the
+/// transaction that brings the response to 128 blobs or more.
 pub const MAX_CELL_BLOBS_SERVE: usize = 128;
 
 /// How often a peer regains one blob of its cell budget, up to [`MAX_CELL_BLOBS_SERVE`].
@@ -88,8 +87,7 @@ pub const MAX_CELL_BLOBS_SERVE: usize = 128;
 /// Peers fetch cells about once per blob transaction, so 8 blobs a second is well above what blocks
 /// carry and leaves room for a backlog. It bounds the cells computed for one peer from blobs stored
 /// in full to about 15 ms of work a second; every peer is served on the same task. Only blobs
-/// requested with a parity column count, since data columns are copied from the blobs, so peers
-/// fetching blobs are never refused.
+/// requested with a parity column count toward the peer budget.
 const CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
 
 /// Most peers whose cell budgets are tracked; a peer evicted past it starts again with a full one.
@@ -487,13 +485,24 @@ where
         let shared_mask = if request.cell_mask.is_indexed() { None } else { request.cell_mask(0) };
         // Indexed requests are validated to have unique hashes, shared ones are not.
         let mut seen = B256Set::default();
-        // Blobs served with a parity column, which needs a KZG computation unless cached.
-        let mut computed = 0;
+        let mut served_blobs = 0usize;
+        let mut parity_blobs = 0usize;
+        // Data-only requests should not evict peers with active parity budgets.
+        let masks = match &request.cell_mask {
+            CellMasks::Shared(mask) => std::slice::from_ref(mask),
+            CellMasks::Indexed { masks, .. } => masks.as_slice(),
+        };
         let now = Instant::now();
-        let budget = self.cell_budgets.get_or_insert(peer_id, || CellBudget::new(now));
-        let max_blobs =
+        let budget = if !request.hashes.is_empty() &&
+            masks.iter().any(|&mask| !BlobCellMask::new(mask).is_subset_of(DATA_COLUMNS))
+        {
+            self.cell_budgets.get_or_insert(peer_id, || CellBudget::new(now))
+        } else {
+            None
+        };
+        let max_parity_blobs =
             budget.as_ref().map_or(MAX_CELL_BLOBS_SERVE, |budget| budget.available(now));
-        if max_blobs == 0 {
+        if max_parity_blobs == 0 {
             trace!(target: "net::eth", ?peer_id, "Peer used up its cell budget");
         }
 
@@ -501,9 +510,10 @@ where
             // Indexed tables were validated before any blob-store lookup or cell allocation.
             let Some(cell_mask) = shared_mask.or_else(|| request.cell_mask(index)) else { break };
             let parity = !cell_mask.is_subset_of(DATA_COLUMNS);
+            let columns = cell_mask.count();
             // An empty mask selects no cells, and a repeated hash adds nothing to the response.
-            if cell_mask.count() == 0 ||
-                (parity && computed >= max_blobs) ||
+            if columns == 0 ||
+                (parity && parity_blobs >= max_parity_blobs) ||
                 (shared_mask.is_some() && !seen.insert(hash))
             {
                 continue
@@ -512,8 +522,10 @@ where
                 continue;
             };
 
+            let blobs = cells.len() / columns;
+            served_blobs = served_blobs.saturating_add(blobs);
             if parity {
-                computed += cells.len() / cell_mask.count();
+                parity_blobs = parity_blobs.saturating_add(blobs);
             }
             total_bytes += hash.length() + cells.length();
             if let CellMasks::Indexed { masks, .. } = &mut cells_response.cell_mask {
@@ -530,12 +542,12 @@ where
             cells_response.hashes.push(hash);
             cells_response.cells.push(cells);
 
-            if total_bytes > SOFT_RESPONSE_LIMIT {
+            if total_bytes > SOFT_RESPONSE_LIMIT || served_blobs >= MAX_CELL_BLOBS_SERVE {
                 break
             }
         }
         if let Some(budget) = budget {
-            budget.spend(now, computed);
+            budget.spend(now, parity_blobs);
         }
 
         if let CellMasks::Indexed { mask_ids, .. } = &mut cells_response.cell_mask {
@@ -1239,7 +1251,7 @@ mod tests {
     use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
     use alloy_eips::{
         eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-        eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell, BYTES_PER_CELL},
+        eip7594::{BlobTransactionSidecarVariant, Cell, BYTES_PER_CELL},
     };
     use alloy_primitives::{keccak256, Address, Log, LogData, TxHash, B128, U256};
     use alloy_rlp::{Decodable, Encodable};
@@ -1429,11 +1441,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_cells_request_limits_served_blobs() {
+    async fn get_cells_request_limits_served_data_blobs() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
-        // Columns 63 and 64: the second is a parity column, which needs the cells computed.
-        let mask = B128::from((3u128 << 63).to_le_bytes());
+        let mask = B128::from(3u128.to_le_bytes());
         let hashes =
             (0..=MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
         // Each transaction has two blobs and the mask selects two cells of each, so counting
@@ -1457,6 +1468,7 @@ mod tests {
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes.len(), MAX_CELL_BLOBS_SERVE / 2);
         assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_CELL_BLOBS_SERVE / 2);
+        assert!(handler.cell_budgets.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1507,29 +1519,41 @@ mod tests {
         assert_eq!(served(first), MAX_CELL_BLOBS_SERVE / 2);
     }
 
-    #[tokio::test]
-    async fn get_cells_request_serves_data_columns_past_the_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn indexed_cells_serves_data_columns_when_parity_budget_is_exhausted() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
-        let mask = B128::from(3u128.to_le_bytes());
-        let hashes =
-            (0..=MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
+        let get_cells_calls = Arc::new(AtomicUsize::new(0));
+        let parity_mask = B128::from((1u128 << 64).to_le_bytes());
+        let data_mask = B128::from(1u128.to_le_bytes());
+        let parity_hash = B256::ZERO;
+        let data_hash = B256::repeat_byte(1);
         let blob_store = CountingBlobStore {
-            cell_responses: hashes
-                .iter()
-                .map(|&hash| (hash, BlobCellMask::new(mask), vec![Cell::ZERO; 4]))
-                .collect(),
+            get_cells_calls: Arc::clone(&get_cells_calls),
+            cell_responses: vec![
+                (parity_hash, BlobCellMask::new(parity_mask), vec![Cell::ZERO]),
+                (data_hash, BlobCellMask::new(data_mask), vec![Cell::ZERO]),
+            ],
             ..Default::default()
         };
         let mut handler =
             EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
                 .with_blob_store(Box::new(blob_store));
-        // Data columns are copied from the blobs, so neither the cap nor the budget limits them.
-        for _ in 0..2 {
-            let (response, mut rx) = oneshot::channel();
-            let request = GetCells { hashes: hashes.clone(), cell_mask: mask.into() };
-            handler.on_cells_request(PeerId::ZERO, request, response);
-            assert_eq!(rx.try_recv().unwrap().unwrap().hashes.len(), hashes.len());
-        }
+        let now = Instant::now();
+        let mut budget = CellBudget::new(now);
+        budget.spend(now, MAX_CELL_BLOBS_SERVE);
+        handler.cell_budgets.insert(PeerId::ZERO, budget);
+
+        let request =
+            GetCells::from_masks(vec![parity_hash, data_hash], vec![parity_mask, data_mask])
+                .unwrap();
+        let (response, rx) = oneshot::channel();
+        handler.on_cells_request(PeerId::ZERO, request.clone(), response);
+
+        let cells = rx.await.unwrap().unwrap();
+        assert_eq!(cells.hashes, vec![data_hash]);
+        assert_eq!(cells.cell_mask.mask_at(0), Some(data_mask));
+        assert_eq!(cells.validate_response(&request), Ok(()));
+        assert_eq!(get_cells_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
