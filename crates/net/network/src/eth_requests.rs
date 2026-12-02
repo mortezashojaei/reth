@@ -85,9 +85,9 @@ pub const MAX_CELL_BLOBS_SERVE: usize = 128;
 
 /// How often a peer regains one blob of its cell budget, up to [`MAX_CELL_BLOBS_SERVE`].
 ///
-/// Peers fetch cells about once per blob transaction, and a block holds at most 21 blobs every 12
-/// seconds, so 8 blobs a second leaves room for a backlog. It bounds the cells computed for one
-/// peer from blobs stored in full to about 15 ms of work a second.
+/// Peers fetch cells about once per blob transaction, so 8 blobs a second is well above what blocks
+/// carry and leaves room for a backlog. It bounds the cells computed for one peer from blobs stored
+/// in full to about 15 ms of work a second; every peer is served on the same task.
 const CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
 
 /// Most peers whose cell budgets are tracked; a peer evicted past it starts again with a full one.
@@ -487,9 +487,9 @@ where
         let mut seen = B256Set::default();
         let mut blobs = 0;
         let now = Instant::now();
-        let mut budget = self.cell_budgets.get_or_insert(peer_id, || CellBudget::new(now));
+        let budget = self.cell_budgets.get_or_insert(peer_id, || CellBudget::new(now));
         let max_blobs =
-            budget.as_mut().map_or(MAX_CELL_BLOBS_SERVE, |budget| budget.available(now));
+            budget.as_ref().map_or(MAX_CELL_BLOBS_SERVE, |budget| budget.available(now));
         if max_blobs == 0 {
             trace!(target: "net::eth", ?peer_id, "Peer used up its cell budget");
         }
@@ -529,7 +529,7 @@ where
             }
         }
         if let Some(budget) = budget {
-            budget.spend(blobs);
+            budget.spend(now, blobs);
         }
 
         if let CellMasks::Indexed { mask_ids, .. } = &mut cells_response.cell_mask {
@@ -539,38 +539,32 @@ where
     }
 }
 
-/// The blobs a peer may still get cells for, refilled by one every [`CELL_BLOB_REFILL`].
+/// The blobs a peer may get cells for, regaining one every [`CELL_BLOB_REFILL`] up to
+/// [`MAX_CELL_BLOBS_SERVE`].
 #[derive(Debug, Clone, Copy)]
 struct CellBudget {
-    blobs: usize,
-    // When `blobs` was last refilled.
-    refilled: Instant,
+    /// When the budget is full again. Blobs a reply serves past the budget push it further out, so
+    /// they are paid back before the peer gets more.
+    full_at: Instant,
 }
 
 impl CellBudget {
-    // A full budget at `now`.
+    /// A full budget at `now`.
     const fn new(now: Instant) -> Self {
-        Self { blobs: MAX_CELL_BLOBS_SERVE, refilled: now }
+        Self { full_at: now }
     }
 
-    // Refills the budget for the time passed until `now` and returns it.
-    fn available(&mut self, now: Instant) -> usize {
-        let elapsed = now.saturating_duration_since(self.refilled);
-        let refill = elapsed.as_nanos() / CELL_BLOB_REFILL.as_nanos();
-        let refill = usize::try_from(refill).unwrap_or(usize::MAX);
-        self.blobs = self.blobs.saturating_add(refill).min(MAX_CELL_BLOBS_SERVE);
-        if self.blobs == MAX_CELL_BLOBS_SERVE {
-            self.refilled = now;
-        } else {
-            // Keeps the time toward the next blob, which a coarser `refilled` would drop.
-            self.refilled += CELL_BLOB_REFILL * u32::try_from(refill).unwrap_or(u32::MAX);
-        }
-        self.blobs
+    /// Returns the blobs available at `now`.
+    fn available(&self, now: Instant) -> usize {
+        let missing = self.full_at.saturating_duration_since(now).as_nanos();
+        let missing = usize::try_from(missing.div_ceil(CELL_BLOB_REFILL.as_nanos()));
+        MAX_CELL_BLOBS_SERVE.saturating_sub(missing.unwrap_or(usize::MAX))
     }
 
-    // Takes `blobs` off the budget. The last transaction of a reply can go past it by a few blobs.
-    const fn spend(&mut self, blobs: usize) {
-        self.blobs = self.blobs.saturating_sub(blobs);
+    /// Takes the `blobs` served at `now` off the budget.
+    fn spend(&mut self, now: Instant, blobs: usize) {
+        let blobs = u32::try_from(blobs).unwrap_or(u32::MAX);
+        self.full_at = self.full_at.max(now) + CELL_BLOB_REFILL * blobs;
     }
 }
 
@@ -1495,6 +1489,12 @@ mod tests {
 
         tokio::time::advance(CELL_BLOB_REFILL * 2).await;
         assert_eq!(served(first), 1);
+        // One blob of budget still serves a whole transaction, and the blob past it is paid back
+        // before the next one.
+        tokio::time::advance(CELL_BLOB_REFILL).await;
+        assert_eq!(served(first), 1);
+        tokio::time::advance(CELL_BLOB_REFILL).await;
+        assert_eq!(served(first), 0);
         tokio::time::advance(CELL_BLOB_REFILL * 1000).await;
         assert_eq!(served(first), MAX_CELL_BLOBS_SERVE / 2);
     }
@@ -1504,12 +1504,18 @@ mod tests {
         let start = Instant::now();
         let mut budget = CellBudget::new(start);
         assert_eq!(budget.available(start), MAX_CELL_BLOBS_SERVE);
-        budget.spend(MAX_CELL_BLOBS_SERVE + 3);
+        budget.spend(start, MAX_CELL_BLOBS_SERVE + 3);
         assert_eq!(budget.available(start), 0);
+        // The 3 blobs served past the budget are paid back first.
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 3), 0);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 4), 1);
         // Time short of the next blob carries over.
-        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 3 / 2), 1);
-        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 2), 2);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 9 / 2), 1);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 5), 2);
         assert_eq!(budget.available(start + CELL_BLOB_REFILL * 1000), MAX_CELL_BLOBS_SERVE);
+        // A full budget doesn't save up idle time.
+        budget.spend(start + CELL_BLOB_REFILL * 1000, 1);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 1000), MAX_CELL_BLOBS_SERVE - 1);
     }
 
     #[test_case(0)]
