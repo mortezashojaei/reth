@@ -2,7 +2,7 @@
 
 use crate::{
     budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, metered_poll_nested_stream_with_budget,
-    metrics::EthRequestHandlerMetrics, transactions::blob::DATA_COLUMNS,
+    metrics::EthRequestHandlerMetrics,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
 use alloy_eips::{eip7594::BlobCellMask, BlockHashOrNumber};
@@ -32,7 +32,10 @@ use reth_storage_api::{
     GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
     StateRangeProviderFactory,
 };
-use reth_transaction_pool::{blobstore::NoopBlobStore, BlobStore};
+use reth_transaction_pool::{
+    blobstore::{NoopBlobStore, DATA_COLUMNS},
+    BlobStore,
+};
 use std::{
     collections::VecDeque,
     future::Future,
