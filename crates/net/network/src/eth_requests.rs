@@ -20,6 +20,7 @@ use reth_eth_wire::{
     GetBlockAccessLists, GetBlockBodies, GetBlockHeaders, GetCells, GetNodeData, GetReceipts,
     GetReceipts70, HeadersDirection, NetworkPrimitives, NodeData, Receipts, Receipts69, Receipts70,
 };
+use reth_lru::LruMap;
 use reth_network_p2p::{
     error::{RequestError, RequestResult},
     snap::client::SnapResponse,
@@ -45,7 +46,7 @@ use tokio::{
     time::{sleep_until, Instant, Sleep},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, Span};
+use tracing::{debug, error, trace, Span};
 
 // Limits: <https://github.com/ethereum/go-ethereum/blob/b0d44338bbcefee044f1f635a84487cbbd8f0538/eth/protocols/eth/handler.go#L34-L56>
 
@@ -81,6 +82,16 @@ pub const MAX_CELLS_SERVE: usize = 1024;
 /// size alone doesn't bound the work. The handler stops after the transaction that brings the
 /// response to 128 blobs or more.
 pub const MAX_CELL_BLOBS_SERVE: usize = 128;
+
+/// How often a peer regains one blob of its cell budget, up to [`MAX_CELL_BLOBS_SERVE`].
+///
+/// Peers fetch cells about once per blob transaction, and a block holds at most 21 blobs every 12
+/// seconds, so 8 blobs a second leaves room for a backlog. It bounds the cells computed for one
+/// peer from blobs stored in full to about 15 ms of work a second.
+const CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
+
+/// Most peers whose cell budgets are tracked; a peer evicted past it starts again with a full one.
+const MAX_CELL_BUDGET_PEERS: u32 = 1024;
 
 /// Maximum number of bytecode lookups to serve.
 ///
@@ -141,6 +152,8 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     metrics: EthRequestHandlerMetrics,
     /// `snap/2` range requests running or waiting off the handler task.
     state_range_requests: StateRangeRequests,
+    /// How many blobs each peer may still get cells for.
+    cell_budgets: LruMap<PeerId, CellBudget>,
 }
 
 // === impl EthRequestHandler ===
@@ -153,6 +166,7 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
             incoming_requests: ReceiverStream::new(incoming),
             metrics: Default::default(),
             state_range_requests: Default::default(),
+            cell_budgets: LruMap::new(MAX_CELL_BUDGET_PEERS),
         }
     }
 
@@ -447,8 +461,8 @@ where
     }
 
     fn on_cells_request(
-        &self,
-        _peer_id: PeerId,
+        &mut self,
+        peer_id: PeerId,
         request: GetCells,
         response: oneshot::Sender<RequestResult<Cells>>,
     ) {
@@ -472,8 +486,18 @@ where
         // Indexed requests are validated to have unique hashes, shared ones are not.
         let mut seen = B256Set::default();
         let mut blobs = 0;
+        let now = Instant::now();
+        let mut budget = self.cell_budgets.get_or_insert(peer_id, || CellBudget::new(now));
+        let max_blobs =
+            budget.as_mut().map_or(MAX_CELL_BLOBS_SERVE, |budget| budget.available(now));
+        if max_blobs == 0 {
+            trace!(target: "net::eth", ?peer_id, "Peer used up its cell budget");
+        }
 
         for (index, &hash) in request.hashes.iter().take(MAX_CELLS_SERVE).enumerate() {
+            if blobs >= max_blobs {
+                break
+            }
             // Indexed tables were validated before any blob-store lookup or cell allocation.
             let Some(cell_mask) = shared_mask.or_else(|| request.cell_mask(index)) else { break };
             // An empty mask selects no cells, and a repeated hash adds nothing to the response.
@@ -500,15 +524,53 @@ where
             cells_response.hashes.push(hash);
             cells_response.cells.push(cells);
 
-            if total_bytes > SOFT_RESPONSE_LIMIT || blobs >= MAX_CELL_BLOBS_SERVE {
+            if total_bytes > SOFT_RESPONSE_LIMIT {
                 break
             }
+        }
+        if let Some(budget) = budget {
+            budget.spend(blobs);
         }
 
         if let CellMasks::Indexed { mask_ids, .. } = &mut cells_response.cell_mask {
             *mask_ids = response_ids.into();
         }
         let _ = response.send(Ok(cells_response));
+    }
+}
+
+/// The blobs a peer may still get cells for, refilled by one every [`CELL_BLOB_REFILL`].
+#[derive(Debug, Clone, Copy)]
+struct CellBudget {
+    blobs: usize,
+    // When `blobs` was last refilled.
+    refilled: Instant,
+}
+
+impl CellBudget {
+    // A full budget at `now`.
+    const fn new(now: Instant) -> Self {
+        Self { blobs: MAX_CELL_BLOBS_SERVE, refilled: now }
+    }
+
+    // Refills the budget for the time passed until `now` and returns it.
+    fn available(&mut self, now: Instant) -> usize {
+        let elapsed = now.saturating_duration_since(self.refilled);
+        let refill = elapsed.as_nanos() / CELL_BLOB_REFILL.as_nanos();
+        let refill = usize::try_from(refill).unwrap_or(usize::MAX);
+        self.blobs = self.blobs.saturating_add(refill).min(MAX_CELL_BLOBS_SERVE);
+        if self.blobs == MAX_CELL_BLOBS_SERVE {
+            self.refilled = now;
+        } else {
+            // Keeps the time toward the next blob, which a coarser `refilled` would drop.
+            self.refilled += CELL_BLOB_REFILL * u32::try_from(refill).unwrap_or(u32::MAX);
+        }
+        self.blobs
+    }
+
+    // Takes `blobs` off the budget. The last transaction of a reply can go past it by a few blobs.
+    const fn spend(&mut self, blobs: usize) {
+        self.blobs = self.blobs.saturating_sub(blobs);
     }
 }
 
@@ -1325,8 +1387,9 @@ mod tests {
             get_cells_calls: Arc::clone(&get_cells_calls),
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: (0..=MAX_CELLS_SERVE).map(|i| B256::from(U256::from(i))).collect(),
@@ -1351,8 +1414,9 @@ mod tests {
             expected_cell_mask: Some(BlobCellMask::new(mask)),
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request =
             GetCells { hashes: vec![B256::ZERO; MAX_CELLS_SERVE], cell_mask: mask.into() };
@@ -1381,8 +1445,9 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells { hashes, cell_mask: mask.into() };
 
@@ -1391,6 +1456,60 @@ mod tests {
         let cells = rx.await.unwrap().unwrap();
         assert_eq!(cells.hashes.len(), MAX_CELL_BLOBS_SERVE / 2);
         assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_CELL_BLOBS_SERVE / 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_cells_request_charges_the_peer_budget() {
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        let get_cells_calls = Arc::new(AtomicUsize::new(0));
+        let mask = B128::from(3u128.to_le_bytes());
+        let hashes =
+            (0..MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
+        // Each transaction has two blobs.
+        let blob_store = CountingBlobStore {
+            get_cells_calls: Arc::clone(&get_cells_calls),
+            cell_responses: hashes
+                .iter()
+                .map(|&hash| (hash, BlobCellMask::new(mask), vec![Cell::ZERO; 4]))
+                .collect(),
+            ..Default::default()
+        };
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
+        let mut served = |peer| {
+            let (response, mut rx) = oneshot::channel();
+            let request = GetCells { hashes: hashes.clone(), cell_mask: mask.into() };
+            handler.on_cells_request(peer, request, response);
+            rx.try_recv().unwrap().unwrap().hashes.len()
+        };
+        let (first, second) = (PeerId::random(), PeerId::random());
+
+        assert_eq!(served(first), MAX_CELL_BLOBS_SERVE / 2);
+        // A used up budget serves nothing and looks nothing up.
+        let calls = get_cells_calls.load(Ordering::Relaxed);
+        assert_eq!(served(first), 0);
+        assert_eq!(get_cells_calls.load(Ordering::Relaxed), calls);
+        // Each peer has its own budget.
+        assert_eq!(served(second), MAX_CELL_BLOBS_SERVE / 2);
+
+        tokio::time::advance(CELL_BLOB_REFILL * 2).await;
+        assert_eq!(served(first), 1);
+        tokio::time::advance(CELL_BLOB_REFILL * 1000).await;
+        assert_eq!(served(first), MAX_CELL_BLOBS_SERVE / 2);
+    }
+
+    #[test]
+    fn cell_budget_refills_one_blob_per_interval_up_to_the_cap() {
+        let start = Instant::now();
+        let mut budget = CellBudget::new(start);
+        assert_eq!(budget.available(start), MAX_CELL_BLOBS_SERVE);
+        budget.spend(MAX_CELL_BLOBS_SERVE + 3);
+        assert_eq!(budget.available(start), 0);
+        // Time short of the next blob carries over.
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 3 / 2), 1);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 2), 2);
+        assert_eq!(budget.available(start + CELL_BLOB_REFILL * 1000), MAX_CELL_BLOBS_SERVE);
     }
 
     #[test_case(0)]
@@ -1407,8 +1526,9 @@ mod tests {
             expected_cell_mask: Some(BlobCellMask::from_bits(numeric_mask)),
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let wire_mask = B128::from(numeric_mask.to_le_bytes());
         let request = GetCells { hashes: vec![B256::ZERO], cell_mask: wire_mask.into() };
         let mut encoded = Vec::new();
@@ -1444,8 +1564,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         handler.on_cells_request(PeerId::default(), request.clone(), response);
         let cells = rx.await.unwrap().unwrap();
@@ -1463,7 +1584,8 @@ mod tests {
     #[tokio::test]
     async fn indexed_empty_response_preserves_form() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
         let (response, rx) = oneshot::channel();
         let request = GetCells::from_masks(
             vec![B256::ZERO, B256::repeat_byte(1)],
@@ -1490,8 +1612,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let blob_store =
             CountingBlobStore { get_cells_calls: Arc::clone(&calls), ..Default::default() };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: vec![B256::ZERO],
@@ -1519,8 +1642,9 @@ mod tests {
             )],
             ..Default::default()
         };
-        let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+        let mut handler =
+            EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
+                .with_blob_store(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: hashes.clone(),
