@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 /// Normalized transaction announcements.
 pub mod announcement;
-mod blob;
+pub(crate) mod blob;
 
 /// Aggregation on configurable parameters for [`TransactionsManager`].
 pub mod config;

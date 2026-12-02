@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 
 /// The first half of the columns, which hold the blobs. Any other half needs a KZG recovery that
 /// recomputes every proof, about ten times the cost of validating the blobs.
-pub(super) const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
+pub(crate) const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.

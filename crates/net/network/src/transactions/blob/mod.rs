@@ -5,4 +5,4 @@ mod error;
 mod fetcher;
 mod unverified;
 
-pub(crate) use fetcher::BlobFetcher;
+pub(crate) use fetcher::{BlobFetcher, DATA_COLUMNS};
